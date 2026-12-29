@@ -7,6 +7,8 @@ import {
   TokenStore,
   AuthorizationCodeStore,
   createAuthMiddleware,
+  parseBearerToken,
+  handleOAuthError,
   createToken,
   verifyToken,
   generateCodeChallenge,
@@ -827,5 +829,142 @@ describe('Session and code expiry boundaries', () => {
     const refreshMap = (store as unknown as { refreshTokens: Map<string, RefreshToken> }).refreshTokens;
     assert.strictEqual(accessMap.has('expired-a'), false);
     assert.strictEqual(refreshMap.has('expired-rt-a'), false);
+  });
+});
+
+describe('Auth middleware hardening', () => {
+  function makeRes(headersSent = false) {
+    const state: { statusCode: number; body?: unknown; statusCalled: boolean } = {
+      statusCode: 200,
+      statusCalled: false,
+    };
+    const res = {
+      headersSent,
+      status(code: number) {
+        if (headersSent) {
+          throw new Error('ERR_HTTP_HEADERS_SENT: Cannot set headers after they are sent');
+        }
+        state.statusCode = code;
+        state.statusCalled = true;
+        return res;
+      },
+      json(payload: unknown) {
+        state.body = payload;
+        return res;
+      },
+    } as unknown as Response;
+    return { res, state };
+  }
+
+  it('extracts Bearer tokens with RFC 7235 spacing and rejects empty credentials', () => {
+    assert.strictEqual(parseBearerToken({ authorization: 'Bearer abc.def' }), 'abc.def');
+    assert.strictEqual(parseBearerToken({ authorization: 'bearer xyz' }), 'xyz');
+    assert.strictEqual(parseBearerToken({ authorization: 'Bearer    multi-space' }), 'multi-space');
+    assert.strictEqual(parseBearerToken({ authorization: '  Bearer padded  ' }), 'padded');
+
+    assert.strictEqual(parseBearerToken({ authorization: 'Bearer ' }), undefined);
+    assert.strictEqual(parseBearerToken({ authorization: 'Bearer   ' }), undefined);
+    assert.strictEqual(parseBearerToken({ authorization: 'Bearer' }), undefined);
+    assert.strictEqual(parseBearerToken({ authorization: 'Bearer a b' }), undefined);
+    assert.strictEqual(parseBearerToken({ authorization: 'Basic abc' }), undefined);
+    assert.strictEqual(parseBearerToken({}), undefined);
+    assert.strictEqual(
+      parseBearerToken({ authorization: ['Bearer a', 'Bearer b'] as unknown as string }),
+      undefined
+    );
+  });
+
+  it('authenticates valid multi-space Bearer headers through middleware', async () => {
+    const provider = new OAuth2Provider({ accessTokenTtlSeconds: 60 });
+    provider.setCredentialVerifier({
+      async verify() {
+        return { userId: '99', nick: 'bob' };
+      },
+    });
+    provider.registerClient({
+      clientId: 'web',
+      name: 'Web',
+      redirectUris: ['http://localhost:3000/callback'],
+      allowedGrants: ['password'],
+    });
+
+    const pair = await provider.token({
+      grant_type: 'password',
+      client_id: 'web',
+      username: 'bob',
+      password: 'pw',
+    });
+
+    const middleware = createAuthMiddleware(provider);
+    const req = { headers: { authorization: `Bearer   ${pair.access_token}` }, url: '/' } as unknown as Request;
+    const { res } = makeRes();
+    let nextArgs: unknown[] | undefined;
+    await middleware(req, res, ((...args: unknown[]) => { nextArgs = args; }) as NextFunction);
+
+    assert.deepStrictEqual(nextArgs, []);
+    assert.strictEqual(req.auth?.userId, '99');
+  });
+
+  it('routes token lookup failures to next(err) instead of rejecting the middleware promise', async () => {
+    const failure = new Error('token store read failure');
+    const failingProvider = {
+      lookupAccessToken() {
+        throw failure;
+      },
+    } as unknown as OAuth2Provider;
+
+    const middleware = createAuthMiddleware(failingProvider);
+    const req = { headers: { authorization: 'Bearer some-token' }, url: '/' } as unknown as Request;
+    const { res, state } = makeRes();
+    let nextError: unknown;
+
+    await assert.doesNotReject(async () => {
+      await middleware(req, res, ((err?: unknown) => { nextError = err; }) as NextFunction);
+    });
+
+    assert.strictEqual(nextError, failure);
+    assert.strictEqual(req.auth, undefined);
+    assert.strictEqual(state.statusCalled, false);
+  });
+
+  it('delegates handleOAuthError to next(err) when headers were already sent', () => {
+    const err = new Error('stream failed midway');
+    const { res, state } = makeRes(true);
+    let nextError: unknown;
+
+    handleOAuthError(err, {} as Request, res, ((e?: unknown) => { nextError = e; }) as NextFunction);
+
+    assert.strictEqual(nextError, err);
+    assert.strictEqual(state.statusCalled, false);
+    assert.strictEqual(state.body, undefined);
+  });
+
+  it('does not leak internal exception details in 500 responses', () => {
+    const secretDetail = 'INTERNAL_SQL_SECRET_DETAIL_9f31';
+    const { res, state } = makeRes();
+
+    handleOAuthError(new Error(`database constraint failed: ${secretDetail}`), {} as Request, res, (() => {}) as NextFunction);
+
+    assert.strictEqual(state.statusCode, 500);
+    const body = state.body as { error: string; error_description: string };
+    assert.strictEqual(body.error, 'server_error');
+    assert.strictEqual(body.error_description, 'Internal server error');
+    assert.ok(!JSON.stringify(body).includes(secretDetail));
+  });
+
+  it('still returns OAuthError codes, descriptions, and status codes', () => {
+    const { res, state } = makeRes();
+    handleOAuthError(
+      new OAuthError('invalid_grant', 'Invalid or expired token', 400),
+      {} as Request,
+      res,
+      (() => {}) as NextFunction
+    );
+
+    assert.strictEqual(state.statusCode, 400);
+    assert.deepStrictEqual(state.body, {
+      error: 'invalid_grant',
+      error_description: 'Invalid or expired token',
+    });
   });
 });
