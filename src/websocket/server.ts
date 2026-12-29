@@ -26,7 +26,7 @@ export class IrcWebSocketServer {
 
   constructor(options: WebSocketServerOptions) {
     this.connections = new ConnectionManager({
-      messageRepository: options.messageRepository,
+      messageRepository: options.bouncerManager ? undefined : options.messageRepository,
       uploadRepository: options.uploadRepository,
     });
     this.bouncer = options.bouncerManager;
@@ -35,6 +35,9 @@ export class IrcWebSocketServer {
 
     if (this.bouncer) {
       this.bouncer.setBroadcastFn((msg) => this.broadcast(msg));
+      this.connections.onMessage((cid, msg) => {
+        this.bouncer?.handleClientMessage(cid, msg);
+      });
     }
 
     this.wss = new WebSocketServer({
@@ -70,13 +73,6 @@ export class IrcWebSocketServer {
           });
         }
       }
-
-      // Handle messages from client through bouncer
-      this.connections.onMessage((cid, msg) => {
-        if (this.bouncer) {
-          this.bouncer.handleClientMessage(cid, msg);
-        }
-      });
     });
   }
 
@@ -122,7 +118,7 @@ export class IrcWebSocketServer {
   close(): Promise<void> {
     return new Promise((resolve) => {
       for (const client of this.connections.getAllClients()) {
-        client.socket.close();
+        client.socket.terminate();
       }
       this.wss.close(() => resolve());
     });

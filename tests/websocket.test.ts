@@ -125,6 +125,44 @@ describe('ConnectionManager', () => {
     assert.strictEqual(handlerCalled, true);
     assert.strictEqual(receivedMsg!.command, 'PRIVMSG');
   });
+
+  it('ignores invalid message shapes and continues past throwing handlers', async () => {
+    const received: IrcMessage[] = [];
+    let messageHandler: ((data: Buffer) => void) | null = null;
+    const mockSocket = {
+      close() {},
+      on(event: string, handler: (data: Buffer) => void) {
+        if (event === 'message') messageHandler = handler;
+      },
+      readyState: 1,
+    } as unknown as WebSocket;
+
+    manager.onMessage(() => {
+      throw new Error('handler boom');
+    });
+    manager.onMessage((_clientId, msg) => {
+      received.push(msg);
+    });
+
+    manager.addClient(mockSocket);
+    const deliver = (payload: unknown) => {
+      const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      messageHandler!(Buffer.from(raw));
+    };
+
+    deliver('not json');
+    deliver(null);
+    deliver([1, 2]);
+    deliver({ command: 123, params: [] });
+    deliver({ command: 'PRIVMSG', params: 'oops' });
+    deliver({ command: 'PRIVMSG', params: [1, 2] });
+    deliver({ command: 'QUIT' });
+
+    await wait(50);
+    assert.strictEqual(received.length, 1);
+    assert.strictEqual(received[0].command, 'QUIT');
+    assert.deepStrictEqual(received[0].params, []);
+  });
 });
 
 describe('IrcWebSocketServer', () => {
@@ -209,5 +247,46 @@ describe('IrcWebSocketServer', () => {
     assert.strictEqual(receivedMsg!.command, 'PRIVMSG');
     assert.deepStrictEqual(receivedMsg!.params, msg.params);
     ws.close();
+  });
+
+  it('forwards each client message to bouncer only once regardless of client count', async () => {
+    const handled: Array<{ clientId: string; msg: IrcMessage }> = [];
+    const bouncerStub = {
+      setBroadcastFn: () => {},
+      getNetworkStatuses: () => [],
+      handleClientMessage: (clientId: string, msg: IrcMessage) => {
+        handled.push({ clientId, msg });
+      },
+    };
+    await wsServer.close();
+    wsServer = new IrcWebSocketServer({
+      httpServer,
+      path: '/ws',
+      bouncerManager: bouncerStub as never,
+    });
+
+    const ws1 = new WebSocket(`ws://localhost:${port}/ws`);
+    const ws2 = new WebSocket(`ws://localhost:${port}/ws`);
+    await waitForMessage(ws1);
+    await waitForMessage(ws2);
+
+    ws2.send(JSON.stringify({ command: 'PRIVMSG', params: ['#general', 'once'] }));
+    await wait(100);
+
+    assert.strictEqual(handled.length, 1);
+    assert.deepStrictEqual(handled[0].msg.params, ['#general', 'once']);
+
+    ws1.close();
+    ws2.close();
+    await wait(30);
+  });
+
+  it('closes promptly even with connected clients', async () => {
+    const ws = new WebSocket(`ws://localhost:${port}/ws`);
+    await waitForMessage(ws);
+
+    await wsServer.close();
+    assert.strictEqual(wsServer.clientsCount, 0);
+    ws.terminate();
   });
 });

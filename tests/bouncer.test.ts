@@ -2,8 +2,13 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import { MessageBuffer } from '../src/bouncer/buffer';
 import { BouncerManager } from '../src/bouncer/manager';
-import { NetworkRepository, DatabaseConnection, resetDatabase } from '../src/db/index';
-import { unlinkSync } from 'fs';
+import { IrcWebSocketServer } from '../src/websocket/server';
+import { NetworkRepository, MessageRepository, DatabaseConnection, resetDatabase } from '../src/db/index';
+import { unlinkSync, mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { createServer } from 'http';
+import { WebSocket } from 'ws';
 import { IrcMessage } from '../src/irc/types';
 
 const TEST_DB = './data/test-bouncer.db';
@@ -385,5 +390,163 @@ describe('NetworkRepository', () => {
     assert.strictEqual(await networks.count(), 0);
     await networks.create({ name: 'a', host: 'localhost', port: 6667, nick: 'test' });
     assert.strictEqual(await networks.count(), 1);
+  });
+});
+
+describe('Bouncer buffering and persistence integration', () => {
+  let tempDir: string;
+  let db: DatabaseConnection;
+  let networks: NetworkRepository;
+  let messages: MessageRepository;
+  let bouncer: BouncerManager;
+
+  beforeEach(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'vhs-irc-bouncer-'));
+    db = new DatabaseConnection(join(tempDir, 'test.db'));
+    await db.init();
+    networks = new NetworkRepository(db);
+    messages = new MessageRepository(db);
+    bouncer = new BouncerManager({ networkRepository: networks, messageRepository: messages });
+  });
+
+  afterEach(async () => {
+    await bouncer.shutdown();
+    await db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('buffers incoming messages for offline clients and replays them once', async () => {
+    const record = await networks.create({
+      name: 'buffnet',
+      host: '127.0.0.1',
+      port: 1,
+      nick: 'testuser',
+    });
+    const conn = await bouncer.addNetwork(record);
+    conn.disconnect();
+
+    const broadcasted: IrcMessage[] = [];
+    bouncer.setBroadcastFn((msg) => broadcasted.push(msg));
+
+    bouncer.clientDisconnected('clientA');
+
+    (bouncer as any).handleNetworkMessage(record.id, record.name, {
+      command: 'PRIVMSG',
+      prefix: { raw: 'alice!u@h', nick: 'alice' },
+      params: ['#chan', 'hello offline'],
+    });
+
+    assert.strictEqual(broadcasted.length, 1);
+
+    const replay = bouncer.getReplayMessages('clientA');
+    assert.strictEqual(replay.length, 1);
+    assert.strictEqual(replay[0].command, 'NETWORK_MSG');
+    assert.deepStrictEqual(replay[0].params, [record.name, 'PRIVMSG', '#chan', 'hello offline']);
+    assert.strictEqual(replay[0].prefix?.nick, 'alice');
+
+    bouncer.markReplayDelivered('clientA');
+    assert.deepStrictEqual(bouncer.getReplayMessages('clientA'), []);
+
+    (bouncer as any).handleNetworkMessage(record.id, record.name, {
+      command: 'PRIVMSG',
+      params: ['#chan', 'live now'],
+    });
+    assert.deepStrictEqual(bouncer.getReplayMessages('clientA'), []);
+  });
+
+  it('persists outgoing PRIVMSG once with network nick and non-# channel prefixes', async () => {
+    const record = await networks.create({
+      name: 'persistnet',
+      host: '127.0.0.1',
+      port: 1,
+      nick: 'myrealnick',
+    });
+    const conn = await bouncer.addNetwork(record);
+    conn.disconnect();
+    (conn as any).state = 'registered';
+    const sent: IrcMessage[] = [];
+    (conn as any).send = (msg: IrcMessage) => {
+      sent.push(msg);
+    };
+
+    bouncer.handleClientMessage('clientA', {
+      command: 'PRIVMSG',
+      params: ['#chan', 'hello there'],
+    });
+    bouncer.handleClientMessage('clientA', {
+      command: 'PRIVMSG',
+      params: ['&local', 'local hello'],
+    });
+
+    await wait(100);
+    const all = await messages.findRecent(10);
+    assert.strictEqual(all.length, 2);
+    assert.strictEqual(sent.length, 2);
+    for (const row of all) {
+      assert.strictEqual(row.nick, 'myrealnick');
+      assert.strictEqual(row.network_id, record.id);
+    }
+    assert.ok(all.some((r) => r.channel === '#chan'));
+    assert.ok(all.some((r) => r.channel === '&local'));
+
+    (conn as any).state = 'disconnected';
+    bouncer.handleClientMessage('clientA', {
+      command: 'PRIVMSG',
+      params: ['#chan', 'not sent'],
+    });
+    await wait(50);
+    assert.strictEqual(await messages.count(), 2);
+  });
+
+  it('stores each client PRIVMSG once when WebSocket server and bouncer share message repository', async () => {
+    const httpServer = createServer();
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const port = (httpServer.address() as { port: number }).port;
+
+    bouncer = new BouncerManager({
+      networkRepository: networks,
+      messageRepository: messages,
+    });
+    const record = await networks.create({
+      name: 'wsnet',
+      host: '127.0.0.1',
+      port: 1,
+      nick: 'wsnick',
+    });
+    const conn = await bouncer.addNetwork(record);
+    conn.disconnect();
+    (conn as any).state = 'registered';
+    (conn as any).send = () => {};
+
+    const wsServer = new IrcWebSocketServer({
+      httpServer,
+      path: '/ws',
+      messageRepository: messages,
+      bouncerManager: bouncer,
+    });
+
+    try {
+      const ws1 = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      const ws2 = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      await new Promise<void>((resolve) => ws1.once('open', () => resolve()));
+      await new Promise<void>((resolve) => ws2.once('open', () => resolve()));
+      await wait(50);
+
+      ws2.send(JSON.stringify({ command: 'PRIVMSG', params: ['#chan', 'single copy'] }));
+      await wait(150);
+
+      assert.strictEqual(await messages.count(), 1);
+      const rows = await messages.findRecent(10);
+      assert.strictEqual(rows[0].content, 'single copy');
+      assert.strictEqual(rows[0].nick, 'wsnick');
+      assert.strictEqual(rows[0].network_id, record.id);
+
+      ws1.close();
+      ws2.close();
+      await wait(30);
+    } finally {
+      await wsServer.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
   });
 });

@@ -80,33 +80,52 @@ export class ConnectionManager {
   }
 
   private async handleMessage(clientId: string, data: Buffer | ArrayBuffer | Buffer[]): Promise<void> {
+    let msg: IrcMessage;
     try {
       const text = data.toString();
-      const msg = JSON.parse(text) as IrcMessage;
-
-      if (this.messageRepository && msg.command === 'PRIVMSG') {
-        const channel = msg.params[0]?.startsWith('#') ? msg.params[0] : undefined;
-        const content = msg.params[1] || '';
-        const client = this.clients.get(clientId);
-        const nick = client?.nick || 'unknown';
-
-        try {
-          await this.messageRepository.create({
-            channel,
-            nick,
-            content,
-            command: msg.command,
-          });
-        } catch (err) {
-          console.error('Failed to persist message:', err);
-        }
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return;
       }
-
-      for (const handler of this.messageHandlers) {
-        handler(clientId, msg);
+      if (typeof parsed.command !== 'string' || !parsed.command) {
+        return;
       }
+      if (parsed.params === undefined) {
+        parsed.params = [];
+      }
+      if (!Array.isArray(parsed.params) || !parsed.params.every((p: unknown) => typeof p === 'string')) {
+        return;
+      }
+      msg = parsed as IrcMessage;
     } catch {
-      // Ignore malformed messages
+      return;
+    }
+
+    if (this.messageRepository && msg.command === 'PRIVMSG') {
+      const target = msg.params[0];
+      const channel = target && ['#', '&', '+', '!'].some((p) => target.startsWith(p)) ? target : undefined;
+      const content = msg.params[1] || '';
+      const client = this.clients.get(clientId);
+      const nick = client?.nick || 'unknown';
+
+      try {
+        await this.messageRepository.create({
+          channel,
+          nick,
+          content,
+          command: msg.command,
+        });
+      } catch (err) {
+        console.error('Failed to persist message:', err);
+      }
+    }
+
+    for (const handler of this.messageHandlers) {
+      try {
+        handler(clientId, msg);
+      } catch {
+        // Continue notifying remaining handlers
+      }
     }
   }
 

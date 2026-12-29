@@ -29,6 +29,7 @@ export class BouncerManager {
   private networks = new Map<number, NetworkConnection>();
   private clientHandlers: BouncerMessageHandler[] = [];
   private buffer = new MessageBuffer();
+  private offlineClients = new Set<string>();
   private options: BouncerOptions;
   private pruneInterval: ReturnType<typeof setInterval> | null = null;
 
@@ -193,8 +194,10 @@ export class BouncerManager {
     }
 
     // Persist and route
-    if (networkId !== null && actualMsg.command === 'PRIVMSG') {
-      const channel = actualMsg.params[0]?.startsWith('#') ? actualMsg.params[0] : undefined;
+    const targetNetwork = networkId !== null ? this.networks.get(networkId) : undefined;
+    if (networkId !== null && targetNetwork && targetNetwork.isConnected && actualMsg.command === 'PRIVMSG') {
+      const target = actualMsg.params[0];
+      const channel = this.isChannelTarget(target) ? target : undefined;
       const content = actualMsg.params[1] || '';
 
       if (this.options.messageRepository) {
@@ -202,7 +205,7 @@ export class BouncerManager {
           .create({
             networkId,
             channel,
-            nick: 'me',
+            nick: targetNetwork.nick,
             content,
             command: 'PRIVMSG',
           })
@@ -211,10 +214,11 @@ export class BouncerManager {
     }
 
     // Send to IRC network
-    if (networkId !== null) {
-      const network = this.networks.get(networkId);
-      if (network && network.isConnected) {
-        network.send(actualMsg);
+    if (targetNetwork && targetNetwork.isConnected) {
+      try {
+        targetNetwork.send(actualMsg);
+      } catch (err) {
+        console.error('Failed to send message to network:', err instanceof Error ? err.message : err);
       }
     }
 
@@ -230,7 +234,7 @@ export class BouncerManager {
   private handleNetworkMessage(networkId: number, networkName: string, msg: IrcMessage): void {
     // Persist to database
     if (this.options.messageRepository && msg.command === 'PRIVMSG') {
-      const channel = msg.params[0]?.startsWith('#') ? msg.params[0] : undefined;
+      const channel = this.isChannelTarget(msg.params[0]) ? msg.params[0] : undefined;
       const content = msg.params[1] || '';
       const nick = msg.prefix?.nick || 'unknown';
 
@@ -263,18 +267,32 @@ export class BouncerManager {
       prefix: msg.prefix,
     };
 
-    this.broadcastToClients(networkId, wrappedMsg);
+    this.broadcastToClients(networkId, wrappedMsg, msg);
   }
 
   /**
    * Broadcast a message to all connected WebSocket clients.
    * If networkId is provided, also buffer for offline clients.
    */
-  broadcastToClients(networkId: number | null, msg: IrcMessage): void {
-    // This will be set by the WebSocket server integration
+  broadcastToClients(networkId: number | null, msg: IrcMessage, rawMsg?: IrcMessage): void {
+    if (networkId !== null && this.offlineClients.size > 0) {
+      const networkName =
+        this.networks.get(networkId)?.name ??
+        (msg.command === 'NETWORK_MSG' ? msg.params[0] : undefined) ??
+        '';
+      const toBuffer = rawMsg ?? msg;
+      for (const clientId of this.offlineClients) {
+        this.buffer.bufferForClient(clientId, networkId, networkName, toBuffer);
+      }
+    }
+
     if (this._broadcastFn) {
       this._broadcastFn(msg);
     }
+  }
+
+  private isChannelTarget(target?: string): boolean {
+    return !!target && ['#', '&', '+', '!'].some((prefix) => target.startsWith(prefix));
   }
 
   private _broadcastFn: ((msg: IrcMessage) => void) | null = null;
@@ -291,6 +309,7 @@ export class BouncerManager {
    * Get replay messages for a client that just connected.
    */
   getReplayMessages(clientId: string): IrcMessage[] {
+    this.clientConnected(clientId);
     const buffered = this.buffer.getUndelivered(clientId);
     return buffered.map((b) => ({
       command: 'NETWORK_MSG',
@@ -310,6 +329,10 @@ export class BouncerManager {
    * Client disconnected - start buffering messages for them.
    */
   clientDisconnected(clientId: string): void {
-    // Messages will automatically be buffered for this client
+    this.offlineClients.add(clientId);
+  }
+
+  clientConnected(clientId: string): void {
+    this.offlineClients.delete(clientId);
   }
 }
