@@ -1,4 +1,5 @@
-import { Socket, connect } from 'net';
+import { Socket, connect, isIP } from 'net';
+import { connect as tlsConnect } from 'tls';
 import { IrcMessage } from '../irc/types';
 import { parseBuffer, serializeMessage } from '../irc/index';
 
@@ -79,29 +80,43 @@ export class NetworkConnection {
     }
 
     this.disconnecting = false;
+    this.clearReconnect();
+    this.clearTimers();
     this.state = 'connecting';
     this.buffer = '';
+    this.currentNick = this.config.nick;
 
-    this.socket = connect({
-      host: this.config.host,
-      port: this.config.port,
-    });
+    let socket: Socket;
+    try {
+      socket = this.config.tls
+        ? tlsConnect({
+            host: this.config.host,
+            port: this.config.port,
+            servername: isIP(this.config.host) ? undefined : this.config.host,
+          })
+        : connect({
+            host: this.config.host,
+            port: this.config.port,
+          });
+    } catch (err) {
+      this.state = 'disconnected';
+      this.events.onError(err instanceof Error ? err : new Error(String(err)));
+      this.scheduleReconnect();
+      return;
+    }
 
-    this.socket.setEncoding('utf8');
+    this.socket = socket;
+    socket.setEncoding('utf8');
 
-    // Connection timeout: destroy socket if not connected within 2 seconds
     this.connectTimeout = setTimeout(() => {
-      if (this.disconnecting) return;
-      if (this.socket && this.state === 'connecting') {
-        this.socket.destroy();
-        this.socket = null;
-        this.state = 'disconnected';
-        this.events.onError(new Error('Connection timeout'));
-      }
+      if (this.disconnecting || this.socket !== socket || this.state !== 'connecting') return;
+      this.connectTimeout = null;
+      this.events.onError(new Error('Connection timeout'));
+      socket.destroy();
     }, 2000);
 
-    this.socket.on('connect', () => {
-      if (this.disconnecting) return;
+    socket.on('connect', () => {
+      if (this.disconnecting || this.socket !== socket) return;
       if (this.connectTimeout) {
         clearTimeout(this.connectTimeout);
         this.connectTimeout = null;
@@ -113,12 +128,14 @@ export class NetworkConnection {
       this.startPingTimer();
     });
 
-    this.socket.on('data', (data: string) => {
-      if (this.disconnecting) return;
+    socket.on('data', (data: string) => {
+      if (this.disconnecting || this.socket !== socket) return;
       this.handleData(data);
     });
 
-    this.socket.on('close', () => {
+    socket.on('close', () => {
+      if (this.socket !== socket) return;
+      this.socket = null;
       if (this.disconnecting) return;
       this.cleanup();
       this.state = 'disconnected';
@@ -126,8 +143,8 @@ export class NetworkConnection {
       this.scheduleReconnect();
     });
 
-    this.socket.on('error', (err: Error) => {
-      if (this.disconnecting) return;
+    socket.on('error', (err: Error) => {
+      if (this.disconnecting || this.socket !== socket) return;
       if (this.connectTimeout) {
         clearTimeout(this.connectTimeout);
         this.connectTimeout = null;
@@ -140,9 +157,10 @@ export class NetworkConnection {
     this.disconnecting = true;
     this.clearReconnect();
     if (this.socket) {
-      this.socket.destroy();
-      this.socket.removeAllListeners();
+      const socket = this.socket;
       this.socket = null;
+      socket.removeAllListeners();
+      socket.destroy();
     }
     this.cleanup();
     this.state = 'disconnected';
@@ -161,8 +179,12 @@ export class NetworkConnection {
     if (!this.socket || this.socket.destroyed) {
       return;
     }
-    this.socket.write(line + '\r\n');
-    this.events.onRawLine(`> ${line}`);
+    const clean = line.replace(/\r?\n$/, '');
+    if (/[\r\n]/.test(clean)) {
+      throw new Error('Raw IRC line cannot contain embedded CR or LF characters');
+    }
+    this.socket.write(clean + '\r\n');
+    this.events.onRawLine(`> ${clean}`);
   }
 
   join(channel: string): void {
@@ -206,6 +228,9 @@ export class NetworkConnection {
 
     for (const msg of messages) {
       this.events.onRawLine(`< ${msg.raw || serializeMessage(msg).trimEnd()}`);
+      if (msg.command === 'PARSE_ERROR') {
+        continue;
+      }
       this.handleMessage(msg);
       this.events.onMessage(msg);
     }
@@ -215,10 +240,13 @@ export class NetworkConnection {
     // Track registration completion
     if (msg.command === '001' || msg.command === '002' || msg.command === '003' || msg.command === '004') {
       this.state = 'registered';
+      if (msg.command === '001' && msg.params[0]) {
+        this.currentNick = msg.params[0];
+      }
     }
 
     // Handle nick changes
-    if (msg.command === 'NICK' && msg.prefix?.nick === this.currentNick) {
+    if (msg.command === 'NICK' && this.isSelf(msg)) {
       this.currentNick = msg.params[0] || msg.params[msg.params.length - 1];
     }
 
@@ -228,11 +256,11 @@ export class NetworkConnection {
     }
 
     // Handle channel joins/parts from server
-    if (msg.command === 'JOIN' && msg.prefix?.nick === this.currentNick) {
+    if (msg.command === 'JOIN' && this.isSelf(msg)) {
       const channel = msg.params[0];
       if (channel) this.channels.add(channel);
     }
-    if (msg.command === 'PART' && msg.prefix?.nick === this.currentNick) {
+    if (msg.command === 'PART' && this.isSelf(msg)) {
       const channel = msg.params[0];
       if (channel) this.channels.delete(channel);
     }
@@ -240,12 +268,20 @@ export class NetworkConnection {
     // Handle forced nick change on collision
     if (msg.command === '433' || msg.command === '436') {
       // Nickname is already in use
-      this.currentNick = `${this.config.nick}_`;
+      this.currentNick = `${this.currentNick}_`;
       this.send({ command: 'NICK', params: [this.currentNick] });
     }
   }
 
+  private isSelf(msg: IrcMessage): boolean {
+    return !!msg.prefix?.nick && msg.prefix.nick.toLowerCase() === this.currentNick.toLowerCase();
+  }
+
   private startPingTimer(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
     this.pingTimer = setInterval(() => {
       if (this.isConnected) {
         this.send({ command: 'PING', params: [this.config.host] });
@@ -273,9 +309,7 @@ export class NetworkConnection {
     }
   }
 
-  private cleanup(): void {
-    this.buffer = '';
-    this.clearReconnect();
+  private clearTimers(): void {
     if (this.connectTimeout) {
       clearTimeout(this.connectTimeout);
       this.connectTimeout = null;
@@ -284,5 +318,12 @@ export class NetworkConnection {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+  }
+
+  private cleanup(): void {
+    this.buffer = '';
+    this.channels.clear();
+    this.clearReconnect();
+    this.clearTimers();
   }
 }
