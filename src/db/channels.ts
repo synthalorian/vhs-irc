@@ -26,14 +26,15 @@ export class ChannelRepository {
     const now = Math.floor(Date.now() / 1000);
     const topic = input.topic || null;
 
-    await this.db.run(
+    const { lastID } = await this.db.run(
       `INSERT INTO channels (network_id, name, topic, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?)`,
       [input.networkId, input.name, topic, now, now]
     );
 
     const row = await this.db.get<ChannelRecord>(
-      `SELECT * FROM channels WHERE rowid = last_insert_rowid()`
+      `SELECT * FROM channels WHERE id = ?`,
+      [lastID]
     );
 
     if (!row) {

@@ -1,7 +1,9 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { DatabaseConnection, MessageRepository, ChannelRepository, UserRepository, UploadRepository, resetDatabase } from '../src/db/index';
-import { unlinkSync } from 'fs';
+import { DatabaseConnection, MessageRepository, ChannelRepository, UserRepository, UploadRepository, NetworkRepository, resetDatabase } from '../src/db/index';
+import { unlinkSync, mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 
 const TEST_DB = './data/test-vhs-irc.db';
 
@@ -550,5 +552,119 @@ describe('Integration', () => {
 
     assert.strictEqual(await uploads.count(), 1);
     assert.strictEqual(await uploads.countByChannel('#general'), 1);
+  });
+});
+
+describe('Database concurrency and integrity regressions', () => {
+  let tempDir: string;
+  let db: DatabaseConnection;
+  let messages: MessageRepository;
+  let channels: ChannelRepository;
+  let users: UserRepository;
+  let networks: NetworkRepository;
+  let uploads: UploadRepository;
+
+  beforeEach(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'vhs-irc-db-'));
+    db = new DatabaseConnection(join(tempDir, 'test.db'));
+    await db.init();
+    messages = new MessageRepository(db);
+    channels = new ChannelRepository(db);
+    users = new UserRepository(db);
+    networks = new NetworkRepository(db);
+    uploads = new UploadRepository(db);
+  });
+
+  afterEach(async () => {
+    await db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('returns the correct row for concurrent message inserts', async () => {
+    const created = await Promise.all([
+      messages.create({ nick: 'u1', content: 'first', channel: '#a' }),
+      messages.create({ nick: 'u2', content: 'second', channel: '#a' }),
+      messages.create({ nick: 'u3', content: 'third', channel: '#a' }),
+      messages.create({ nick: 'u4', content: 'fourth', channel: '#a' }),
+    ]);
+
+    assert.deepStrictEqual(created.map((m) => m.content), ['first', 'second', 'third', 'fourth']);
+    assert.deepStrictEqual(created.map((m) => m.nick), ['u1', 'u2', 'u3', 'u4']);
+    assert.strictEqual(new Set(created.map((m) => m.id)).size, 4);
+  });
+
+  it('returns the correct rows for concurrent inserts in other repositories', async () => {
+    const usersCreated = await Promise.all([
+      users.create({ nick: 'u1' }),
+      users.create({ nick: 'u2' }),
+      users.create({ nick: 'u3' }),
+    ]);
+    assert.deepStrictEqual(usersCreated.map((u) => u.nick), ['u1', 'u2', 'u3']);
+
+    const uploadsCreated = await Promise.all([
+      uploads.create({ filename: 'f1.png', originalName: 'f1.png', mimeType: 'image/png', size: 1 }),
+      uploads.create({ filename: 'f2.png', originalName: 'f2.png', mimeType: 'image/png', size: 2 }),
+    ]);
+    assert.deepStrictEqual(uploadsCreated.map((u) => u.filename), ['f1.png', 'f2.png']);
+
+    const nets = await Promise.all([
+      networks.create({ name: 'net1', host: 'h1', port: 6667, nick: 'n' }),
+      networks.create({ name: 'net2', host: 'h2', port: 6667, nick: 'n' }),
+    ]);
+    assert.deepStrictEqual(nets.map((n) => n.name), ['net1', 'net2']);
+
+    const chans = await Promise.all([
+      channels.create({ networkId: nets[0].id, name: '#one' }),
+      channels.create({ networkId: nets[0].id, name: '#two' }),
+    ]);
+    assert.deepStrictEqual(chans.map((c) => c.name), ['#one', '#two']);
+  });
+
+  it('cascades network deletion to its channels and messages without touching other networks', async () => {
+    const net1 = await networks.create({ name: 'net1', host: 'h1', port: 6667, nick: 'n' });
+    const net2 = await networks.create({ name: 'net2', host: 'h2', port: 6667, nick: 'n' });
+
+    await channels.create({ networkId: net1.id, name: '#a' });
+    await channels.create({ networkId: net2.id, name: '#b' });
+    await messages.create({ networkId: net1.id, channel: '#a', nick: 'u', content: 'n1 msg' });
+    await messages.create({ networkId: net2.id, channel: '#b', nick: 'u', content: 'n2 msg' });
+
+    await networks.deleteById(net1.id);
+
+    assert.strictEqual(await channels.countByNetwork(net1.id), 0);
+    assert.strictEqual(await channels.countByNetwork(net2.id), 1);
+    assert.strictEqual((await messages.findByNetwork(net1.id)).length, 0);
+    assert.strictEqual((await messages.findByNetwork(net2.id)).length, 1);
+
+    await networks.deleteByName('net2');
+    assert.strictEqual(await channels.count(), 0);
+    assert.strictEqual(await messages.count(), 0);
+  });
+
+  it('treats LIKE wildcards literally in message search', async () => {
+    await messages.create({ nick: 'a', content: '100% done' });
+    await messages.create({ nick: 'a', content: '100x done' });
+    await messages.create({ nick: 'a', content: 'a_b test' });
+    await messages.create({ nick: 'a', content: 'axb test' });
+
+    const percent = await messages.search('100%');
+    assert.strictEqual(percent.length, 1);
+    assert.strictEqual(percent[0].content, '100% done');
+
+    const underscore = await messages.search('a_b');
+    assert.strictEqual(underscore.length, 1);
+    assert.strictEqual(underscore[0].content, 'a_b test');
+  });
+
+  it('orders messages deterministically within the same timestamp', async () => {
+    await messages.create({ nick: 'a', channel: '#c', content: 'm1', timestamp: 1000 });
+    await messages.create({ nick: 'a', channel: '#c', content: 'm2', timestamp: 1000 });
+    await messages.create({ nick: 'a', channel: '#c', content: 'm3', timestamp: 1000 });
+
+    const channelHistory = await messages.findByChannel('#c');
+    assert.deepStrictEqual(channelHistory.map((m) => m.content), ['m1', 'm2', 'm3']);
+
+    const recent = await messages.findRecent(3);
+    assert.deepStrictEqual(recent.map((m) => m.content), ['m3', 'm2', 'm1']);
   });
 });

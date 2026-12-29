@@ -24,18 +24,19 @@ export class MessageRepository {
 
   async create(input: CreateMessageInput): Promise<MessageRecord> {
     const command = input.command || 'PRIVMSG';
-    const timestamp = input.timestamp || Math.floor(Date.now() / 1000);
+    const timestamp = input.timestamp ?? Math.floor(Date.now() / 1000);
     const channel = input.channel || null;
-    const networkId = input.networkId || null;
+    const networkId = input.networkId ?? null;
 
-    await this.db.run(
+    const { lastID } = await this.db.run(
       `INSERT INTO messages (network_id, channel, nick, content, command, timestamp)
        VALUES (?, ?, ?, ?, ?, ?)`,
       [networkId, channel, input.nick, input.content, command, timestamp]
     );
 
     const row = await this.db.get<MessageRecord>(
-      `SELECT * FROM messages WHERE rowid = last_insert_rowid()`
+      `SELECT * FROM messages WHERE id = ?`,
+      [lastID]
     );
 
     if (!row) {
@@ -54,36 +55,37 @@ export class MessageRepository {
 
   async findByChannel(channel: string, limit = 100, offset = 0): Promise<MessageRecord[]> {
     return this.db.all<MessageRecord>(
-      `SELECT * FROM messages WHERE channel = ? ORDER BY timestamp ASC LIMIT ? OFFSET ?`,
+      `SELECT * FROM messages WHERE channel = ? ORDER BY timestamp ASC, id ASC LIMIT ? OFFSET ?`,
       [channel, limit, offset]
     );
   }
 
   async findByNetwork(networkId: number, limit = 100, offset = 0): Promise<MessageRecord[]> {
     return this.db.all<MessageRecord>(
-      `SELECT * FROM messages WHERE network_id = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?`,
+      `SELECT * FROM messages WHERE network_id = ? ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?`,
       [networkId, limit, offset]
     );
   }
 
   async findByNick(nick: string, limit = 100, offset = 0): Promise<MessageRecord[]> {
     return this.db.all<MessageRecord>(
-      `SELECT * FROM messages WHERE nick = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?`,
+      `SELECT * FROM messages WHERE nick = ? ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?`,
       [nick, limit, offset]
     );
   }
 
   async findRecent(limit = 100): Promise<MessageRecord[]> {
     return this.db.all<MessageRecord>(
-      `SELECT * FROM messages ORDER BY timestamp DESC LIMIT ?`,
+      `SELECT * FROM messages ORDER BY timestamp DESC, id DESC LIMIT ?`,
       [limit]
     );
   }
 
   async search(query: string, limit = 50): Promise<MessageRecord[]> {
+    const escaped = query.replace(/[\\%_]/g, (ch) => `\\${ch}`);
     return this.db.all<MessageRecord>(
-      `SELECT * FROM messages WHERE content LIKE ? ORDER BY timestamp DESC LIMIT ?`,
-      [`%${query}%`, limit]
+      `SELECT * FROM messages WHERE content LIKE ? ESCAPE '\\' ORDER BY timestamp DESC, id DESC LIMIT ?`,
+      [`%${escaped}%`, limit]
     );
   }
 

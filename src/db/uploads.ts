@@ -28,14 +28,15 @@ export class UploadRepository {
     const uploadedBy = input.uploadedBy || null;
     const channel = input.channel || null;
 
-    await this.db.run(
+    const { lastID } = await this.db.run(
       `INSERT INTO uploads (filename, original_name, mime_type, size, uploaded_by, channel, uploaded_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [input.filename, input.originalName, input.mimeType, input.size, uploadedBy, channel, uploadedAt]
     );
 
     const row = await this.db.get<UploadRecord>(
-      `SELECT * FROM uploads WHERE rowid = last_insert_rowid()`
+      `SELECT * FROM uploads WHERE id = ?`,
+      [lastID]
     );
 
     if (!row) {

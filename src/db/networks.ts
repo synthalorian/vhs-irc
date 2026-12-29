@@ -45,7 +45,7 @@ export class NetworkRepository {
   async create(input: CreateNetworkInput): Promise<NetworkRecord> {
     const now = Math.floor(Date.now() / 1000);
 
-    await this.db.run(
+    const { lastID } = await this.db.run(
       `INSERT INTO networks (name, host, port, tls, nick, username, realname, password, auto_connect, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
@@ -64,7 +64,8 @@ export class NetworkRepository {
     );
 
     const row = await this.db.get<NetworkRecord>(
-      `SELECT * FROM networks WHERE rowid = last_insert_rowid()`
+      `SELECT * FROM networks WHERE id = ?`,
+      [lastID]
     );
 
     if (!row) {
@@ -158,11 +159,23 @@ export class NetworkRepository {
   }
 
   async deleteById(id: number): Promise<void> {
-    await this.db.run(`DELETE FROM networks WHERE id = ?`, [id]);
+    await this.db.run('BEGIN');
+    try {
+      await this.db.run(`DELETE FROM messages WHERE network_id = ?`, [id]);
+      await this.db.run(`DELETE FROM channels WHERE network_id = ?`, [id]);
+      await this.db.run(`DELETE FROM networks WHERE id = ?`, [id]);
+      await this.db.run('COMMIT');
+    } catch (err) {
+      await this.db.run('ROLLBACK').catch(() => {});
+      throw err;
+    }
   }
 
   async deleteByName(name: string): Promise<void> {
-    await this.db.run(`DELETE FROM networks WHERE name = ?`, [name]);
+    const record = await this.findByName(name);
+    if (record) {
+      await this.deleteById(record.id);
+    }
   }
 
   async count(): Promise<number> {

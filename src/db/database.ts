@@ -107,11 +107,11 @@ export class DatabaseConnection {
     this.initialized = true;
   }
 
-  run(sql: string, params: unknown[] = []): Promise<void> {
+  run(sql: string, params: unknown[] = []): Promise<{ lastID: number; changes: number }> {
     return new Promise((resolve, reject) => {
-      this.db.run(sql, params, (err) => {
+      this.db.run(sql, params, function (this: { lastID: number; changes: number }, err: Error | null) {
         if (err) reject(err);
-        else resolve();
+        else resolve({ lastID: this.lastID, changes: this.changes });
       });
     });
   }

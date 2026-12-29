@@ -32,7 +32,7 @@ export class UserRepository {
   async create(input: CreateUserInput): Promise<UserRecord> {
     const now = Math.floor(Date.now() / 1000);
 
-    await this.db.run(
+    const { lastID } = await this.db.run(
       `INSERT INTO users (nick, username, hostname, realname, password_hash, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
@@ -47,7 +47,8 @@ export class UserRepository {
     );
 
     const row = await this.db.get<UserRecord>(
-      `SELECT * FROM users WHERE rowid = last_insert_rowid()`
+      `SELECT * FROM users WHERE id = ?`,
+      [lastID]
     );
 
     if (!row) {
