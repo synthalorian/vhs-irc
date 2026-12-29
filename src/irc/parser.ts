@@ -18,7 +18,7 @@ export class IrcParseError extends Error {
  *   :server 001 nick :Welcome to IRC\r\n
  */
 export function parseLine(line: string): IrcMessage {
-  const trimmed = line.trimEnd();
+  const trimmed = line.replace(/[\r\n]+$/, '');
   const raw = trimmed;
 
   let pos = 0;
@@ -137,7 +137,7 @@ function parsePrefix(prefixStr: string): IrcPrefix {
  */
 export function parseBuffer(data: string): { messages: IrcMessage[]; remainder: string } {
   const messages: IrcMessage[] = [];
-  const lines = data.split('\r\n');
+  const lines = data.split(/\r?\n/);
 
   // The last element is either empty (complete message) or a partial line
   const remainder = lines.pop() || '';

@@ -105,6 +105,19 @@ describe('IRC Parser', () => {
       const msg = parseLine(raw);
       assert.strictEqual(msg.raw, raw);
     });
+
+    it('preserves trailing spaces in trailing parameter', () => {
+      const msg = parseLine(':nick!u@h PRIVMSG #chan :hello   ');
+      assert.deepStrictEqual(msg.params, ['#chan', 'hello   ']);
+      assert.strictEqual(msg.raw, ':nick!u@h PRIVMSG #chan :hello   ');
+    });
+
+    it('accepts lines terminated with CRLF without leaking CR into trailing param', () => {
+      const msg = parseLine('PING :server.example\r\n');
+      assert.strictEqual(msg.command, 'PING');
+      assert.deepStrictEqual(msg.params, ['server.example']);
+      assert.strictEqual(msg.raw, 'PING :server.example');
+    });
   });
 
   describe('parseBuffer', () => {
@@ -132,6 +145,25 @@ describe('IRC Parser', () => {
       const data = 'PING :a\r\n\r\nPONG :b\r\n';
       const { messages, remainder } = parseBuffer(data);
       assert.strictEqual(messages.length, 2);
+    });
+
+    it('handles LF-only line endings', () => {
+      const { messages, remainder } = parseBuffer('PING :a\nPONG :b\n');
+      assert.strictEqual(messages.length, 2);
+      assert.strictEqual(messages[0].command, 'PING');
+      assert.strictEqual(messages[1].command, 'PONG');
+      assert.strictEqual(remainder, '');
+    });
+
+    it('reassembles CRLF split across chunk boundaries', () => {
+      const first = parseBuffer('PING :a\r');
+      assert.strictEqual(first.messages.length, 0);
+      assert.strictEqual(first.remainder, 'PING :a\r');
+
+      const second = parseBuffer(first.remainder + '\nNICK b\r\n');
+      assert.strictEqual(second.messages.length, 2);
+      assert.strictEqual(second.messages[0].params[0], 'a');
+      assert.strictEqual(second.remainder, '');
     });
   });
 
@@ -175,6 +207,22 @@ describe('IRC Parser', () => {
       const msg = parseLine(original);
       const serialized = serializeMessage(msg);
       assert.strictEqual(serialized, `${original}\r\n`);
+    });
+
+    it('rejects CRLF injection in trailing parameter', () => {
+      const msg = makeMessage('PRIVMSG', '#chan', 'hello\r\nQUIT :bye');
+      assert.throws(() => serializeMessage(msg), /cannot contain CR, LF/);
+    });
+
+    it('rejects CRLF injection in middle parameter', () => {
+      const msg = makeMessage('PRIVMSG', '#chan\r\nQUIT', 'hello');
+      assert.throws(() => serializeMessage(msg), /Middle parameter cannot contain/);
+    });
+
+    it('rejects empty middle parameter and invalid command tokens', () => {
+      assert.throws(() => serializeMessage(makeMessage('MODE', '', '+o')), /Middle parameter/);
+      assert.throws(() => serializeMessage({ command: 'PRIVMSG\r\nQUIT', params: [] }));
+      assert.throws(() => serializeMessage({ command: '', params: [] }));
     });
   });
 
