@@ -1,7 +1,19 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert';
-import { OAuth2Provider, OAuthError, createToken, verifyToken, generateCodeChallenge, generateId, getSigningSecret } from '../src/auth';
-import type { TokenPayload } from '../src/auth';
+import type { Request, Response, NextFunction } from 'express';
+import {
+  OAuth2Provider,
+  OAuthError,
+  TokenStore,
+  AuthorizationCodeStore,
+  createAuthMiddleware,
+  createToken,
+  verifyToken,
+  generateCodeChallenge,
+  generateId,
+  getSigningSecret,
+} from '../src/auth';
+import type { TokenPayload, AccessToken, RefreshToken, AuthorizationCode } from '../src/auth';
 
 describe('Auth Crypto', () => {
   it('generates unique ids', () => {
@@ -584,5 +596,236 @@ describe('OAuth Error', () => {
     assert.strictEqual(err.code, 'invalid_request');
     assert.strictEqual(err.statusCode, 400);
     assert.strictEqual(err.message, 'Bad request');
+  });
+});
+
+describe('Session and code expiry boundaries', () => {
+  function accessRecord(overrides: Partial<AccessToken> = {}): AccessToken {
+    return {
+      token: 'access-1',
+      type: 'access_token',
+      clientId: 'web',
+      userId: '42',
+      scope: 'default',
+      expiresAt: 10_000,
+      revoked: false,
+      ...overrides,
+    };
+  }
+
+  function refreshRecord(overrides: Partial<RefreshToken> = {}): RefreshToken {
+    return {
+      token: 'refresh-1',
+      type: 'refresh_token',
+      clientId: 'web',
+      userId: '42',
+      scope: 'default',
+      expiresAt: 10_000,
+      revoked: false,
+      ...overrides,
+    };
+  }
+
+  function codeRecord(overrides: Partial<AuthorizationCode> = {}): AuthorizationCode {
+    return {
+      code: 'code-1',
+      clientId: 'web',
+      redirectUri: 'http://localhost:3000/callback',
+      userId: '42',
+      scope: 'default',
+      expiresAt: 10_000,
+      used: false,
+      ...overrides,
+    };
+  }
+
+  function mockResponse() {
+    const state: { statusCode: number; body?: unknown; ended: boolean } = { statusCode: 200, ended: false };
+    const res = {
+      status(code: number) {
+        state.statusCode = code;
+        return res;
+      },
+      json(payload: unknown) {
+        state.body = payload;
+        state.ended = true;
+        return res;
+      },
+    } as unknown as Response;
+    return { res, state };
+  }
+
+  it('rejects access and refresh tokens at their exact expiry instant', (t) => {
+    const store = new TokenStore();
+    let now = 49_999;
+    t.mock.method(Date, 'now', () => now);
+
+    store.saveAccess(accessRecord({ expiresAt: 50_000 }));
+    store.saveRefresh(refreshRecord({ expiresAt: 50_000 }));
+
+    assert.ok(store.findAccess('access-1'));
+    assert.ok(store.findRefresh('refresh-1'));
+
+    now = 50_000;
+    assert.strictEqual(store.findAccess('access-1'), undefined);
+    assert.strictEqual(store.findRefresh('refresh-1'), undefined);
+  });
+
+  it('rejects authorization codes at their exact expiry instant', (t) => {
+    const store = new AuthorizationCodeStore();
+    let now = 29_999;
+    t.mock.method(Date, 'now', () => now);
+
+    store.save(codeRecord({ code: 'early', expiresAt: 30_000 }));
+    store.save(codeRecord({ code: 'boundary', expiresAt: 30_000 }));
+
+    assert.ok(store.findAndConsume('early'));
+    assert.strictEqual(store.findAndConsume('early'), undefined);
+
+    now = 30_000;
+    assert.strictEqual(store.findAndConsume('boundary'), undefined);
+  });
+
+  it('keeps lookupAccessToken, middleware, and introspection consistent at expiry', async (t) => {
+    const provider = new OAuth2Provider({ accessTokenTtlSeconds: 60, refreshTokenTtlSeconds: 120 });
+    provider.setCredentialVerifier({
+      async verify() {
+        return { userId: '42', nick: 'alice' };
+      },
+    });
+    provider.registerClient({
+      clientId: 'web',
+      name: 'Web',
+      redirectUris: ['http://localhost:3000/callback'],
+      allowedGrants: ['password'],
+    });
+
+    const base = 1_700_000_000_000;
+    let now = base;
+    t.mock.method(Date, 'now', () => now);
+
+    const pair = await provider.token({
+      grant_type: 'password',
+      client_id: 'web',
+      username: 'alice',
+      password: 'secret',
+    });
+    const middleware = createAuthMiddleware(provider);
+
+    now = base + 60_000 - 1;
+    assert.strictEqual(provider.introspect(pair.access_token).active, true);
+    assert.ok(provider.lookupAccessToken(pair.access_token));
+
+    {
+      const { res, state } = mockResponse();
+      const req = { headers: { authorization: `Bearer ${pair.access_token}` } } as unknown as Request;
+      let nextCalled = false;
+      await middleware(req, res, (() => { nextCalled = true; }) as NextFunction);
+      assert.strictEqual(nextCalled, true);
+      assert.strictEqual(req.auth?.userId, '42');
+      assert.strictEqual(state.ended, false);
+    }
+
+    now = base + 60_000;
+    assert.strictEqual(provider.introspect(pair.access_token).active, false);
+    assert.strictEqual(provider.lookupAccessToken(pair.access_token), undefined);
+
+    {
+      const { res, state } = mockResponse();
+      const req = { headers: { authorization: `Bearer ${pair.access_token}` } } as unknown as Request;
+      let nextCalled = false;
+      await middleware(req, res, (() => { nextCalled = true; }) as NextFunction);
+      assert.strictEqual(nextCalled, false);
+      assert.strictEqual(req.auth, undefined);
+      assert.strictEqual(state.statusCode, 401);
+    }
+  });
+
+  it('rejects authorization code exchange at the exact code expiry', async (t) => {
+    const provider = new OAuth2Provider({ authCodeTtlSeconds: 30 });
+    provider.registerClient({
+      clientId: 'web',
+      name: 'Web',
+      redirectUris: ['http://localhost:3000/callback'],
+      allowedGrants: ['authorization_code'],
+    });
+
+    const base = 1_700_000_000_000;
+    let now = base;
+    t.mock.method(Date, 'now', () => now);
+
+    const auth = provider.authorize(
+      {
+        response_type: 'code',
+        client_id: 'web',
+        redirect_uri: 'http://localhost:3000/callback',
+      },
+      '42'
+    );
+
+    now = base + 30_000;
+    await assert.rejects(
+      provider.token({
+        grant_type: 'authorization_code',
+        client_id: 'web',
+        code: auth.code,
+        redirect_uri: 'http://localhost:3000/callback',
+      }),
+      (err: Error) => err instanceof OAuthError && err.code === 'invalid_grant'
+    );
+  });
+
+  it('prunes expired and revoked entries so stores do not grow unboundedly', (t) => {
+    const tokenStore = new TokenStore();
+    const codeStore = new AuthorizationCodeStore();
+    let now = 1_000;
+    t.mock.method(Date, 'now', () => now);
+
+    for (let i = 0; i < 25; i++) {
+      tokenStore.saveAccess(accessRecord({ token: `at-${i}`, expiresAt: 2_000 }));
+      tokenStore.saveRefresh(refreshRecord({ token: `rt-${i}`, expiresAt: 2_000 }));
+      codeStore.save(codeRecord({ code: `c-${i}`, expiresAt: 2_000 }));
+    }
+
+    tokenStore.saveAccess(accessRecord({ token: 'revoked-at', expiresAt: 100_000 }));
+    tokenStore.revokeAccess('revoked-at');
+
+    now = 2_000;
+    tokenStore.saveAccess(accessRecord({ token: 'fresh-at', expiresAt: 100_000 }));
+    tokenStore.saveRefresh(refreshRecord({ token: 'fresh-rt', expiresAt: 100_000 }));
+    codeStore.save(codeRecord({ code: 'fresh-code', expiresAt: 100_000 }));
+
+    const accessMap = (tokenStore as unknown as { accessTokens: Map<string, AccessToken> }).accessTokens;
+    const refreshMap = (tokenStore as unknown as { refreshTokens: Map<string, RefreshToken> }).refreshTokens;
+    const codeMap = (codeStore as unknown as { codes: Map<string, AuthorizationCode> }).codes;
+
+    assert.strictEqual(accessMap.size, 1);
+    assert.strictEqual(refreshMap.size, 1);
+    assert.strictEqual(codeMap.size, 1);
+    assert.ok(tokenStore.findAccess('fresh-at'));
+    assert.ok(tokenStore.findRefresh('fresh-rt'));
+    assert.ok(codeStore.findAndConsume('fresh-code'));
+  });
+
+  it('deletes expired entries encountered during lookup without affecting other users', (t) => {
+    const store = new TokenStore();
+    let now = 1_000;
+    t.mock.method(Date, 'now', () => now);
+
+    store.saveAccess(accessRecord({ token: 'expired-a', userId: 'u1', expiresAt: 1_500 }));
+    store.saveAccess(accessRecord({ token: 'active-b', userId: 'u2', expiresAt: 10_000 }));
+    store.saveRefresh(refreshRecord({ token: 'expired-rt-a', userId: 'u1', expiresAt: 1_500 }));
+
+    now = 1_500;
+    assert.strictEqual(store.findAccess('expired-a'), undefined);
+    assert.strictEqual(store.findRefresh('expired-rt-a'), undefined);
+
+    store.revokeAllForUser('u2');
+    assert.strictEqual(store.findAccess('active-b'), undefined);
+
+    const accessMap = (store as unknown as { accessTokens: Map<string, AccessToken> }).accessTokens;
+    const refreshMap = (store as unknown as { refreshTokens: Map<string, RefreshToken> }).refreshTokens;
+    assert.strictEqual(accessMap.has('expired-a'), false);
+    assert.strictEqual(refreshMap.has('expired-rt-a'), false);
   });
 });

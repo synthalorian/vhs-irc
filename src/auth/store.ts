@@ -24,6 +24,7 @@ export class AuthorizationCodeStore {
   private codes = new Map<string, AuthorizationCode>();
 
   save(code: AuthorizationCode): AuthorizationCode {
+    this.pruneExpired();
     this.codes.set(code.code, code);
     return code;
   }
@@ -32,13 +33,25 @@ export class AuthorizationCodeStore {
     const record = this.codes.get(code);
     if (!record) return undefined;
     if (record.used) return undefined;
-    if (Date.now() > record.expiresAt) return undefined;
+    if (Date.now() >= record.expiresAt) {
+      this.codes.delete(code);
+      return undefined;
+    }
     record.used = true;
     return record;
   }
 
   revoke(code: string): void {
     this.codes.delete(code);
+  }
+
+  private pruneExpired(): void {
+    const now = Date.now();
+    for (const [key, record] of this.codes.entries()) {
+      if (record.expiresAt <= now) {
+        this.codes.delete(key);
+      }
+    }
   }
 }
 
@@ -47,6 +60,7 @@ export class TokenStore {
   private refreshTokens = new Map<string, RefreshToken>();
 
   saveAccess(token: AccessToken): AccessToken {
+    this.pruneInactive();
     this.accessTokens.set(token.token, token);
     return token;
   }
@@ -54,8 +68,10 @@ export class TokenStore {
   findAccess(token: string): AccessToken | undefined {
     const record = this.accessTokens.get(token);
     if (!record) return undefined;
-    if (record.revoked) return undefined;
-    if (Date.now() > record.expiresAt) return undefined;
+    if (record.revoked || Date.now() >= record.expiresAt) {
+      this.accessTokens.delete(token);
+      return undefined;
+    }
     return record;
   }
 
@@ -65,6 +81,7 @@ export class TokenStore {
   }
 
   saveRefresh(token: RefreshToken): RefreshToken {
+    this.pruneInactive();
     this.refreshTokens.set(token.token, token);
     return token;
   }
@@ -72,8 +89,10 @@ export class TokenStore {
   findRefresh(token: string): RefreshToken | undefined {
     const record = this.refreshTokens.get(token);
     if (!record) return undefined;
-    if (record.revoked) return undefined;
-    if (Date.now() > record.expiresAt) return undefined;
+    if (record.revoked || Date.now() >= record.expiresAt) {
+      this.refreshTokens.delete(token);
+      return undefined;
+    }
     return record;
   }
 
@@ -88,6 +107,20 @@ export class TokenStore {
     }
     for (const t of this.refreshTokens.values()) {
       if (t.userId === userId) t.revoked = true;
+    }
+  }
+
+  private pruneInactive(): void {
+    const now = Date.now();
+    for (const [key, record] of this.accessTokens.entries()) {
+      if (record.revoked || record.expiresAt <= now) {
+        this.accessTokens.delete(key);
+      }
+    }
+    for (const [key, record] of this.refreshTokens.entries()) {
+      if (record.revoked || record.expiresAt <= now) {
+        this.refreshTokens.delete(key);
+      }
     }
   }
 }
