@@ -79,6 +79,13 @@ describe('Auth Crypto', () => {
     assert.notStrictEqual(generateCodeChallenge(v), generateCodeChallenge(v + 'x'));
   });
 
+  it('computes S256 challenge per RFC 7636', () => {
+    assert.strictEqual(
+      generateCodeChallenge('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'),
+      'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM'
+    );
+  });
+
   it('reads secret from env or fallback', () => {
     const original = process.env.VHS_IRC_AUTH_SECRET;
     delete process.env.VHS_IRC_AUTH_SECRET;
@@ -318,6 +325,127 @@ describe('OAuth2Provider', () => {
           ),
         (err: Error) => err instanceof OAuthError && err.code === 'invalid_request'
       );
+    });
+
+    it('rejects non-S256 or omitted PKCE method so PKCE cannot be silently skipped', () => {
+      const challenge = generateCodeChallenge(generateId());
+
+      assert.throws(
+        () =>
+          provider.authorize(
+            {
+              response_type: 'code',
+              client_id: 'web',
+              redirect_uri: 'http://localhost:3000/callback',
+              code_challenge: challenge,
+            },
+            '42'
+          ),
+        (err: Error) => err instanceof OAuthError && err.code === 'invalid_request'
+      );
+
+      assert.throws(
+        () =>
+          provider.authorize(
+            {
+              response_type: 'code',
+              client_id: 'web',
+              redirect_uri: 'http://localhost:3000/callback',
+              code_challenge: challenge,
+              code_challenge_method: 'plain',
+            },
+            '42'
+          ),
+        (err: Error) => err instanceof OAuthError && err.code === 'invalid_request'
+      );
+
+      assert.throws(
+        () =>
+          provider.authorize(
+            {
+              response_type: 'code',
+              client_id: 'web',
+              redirect_uri: 'http://localhost:3000/callback',
+              code_challenge_method: 'S256',
+            },
+            '42'
+          ),
+        (err: Error) => err instanceof OAuthError && err.code === 'invalid_request'
+      );
+    });
+
+    it('enforces allowedGrants on clients', async () => {
+      provider.registerClient({
+        clientId: 'code-only',
+        name: 'Code Only',
+        redirectUris: ['http://localhost:3000/callback'],
+        allowedGrants: ['authorization_code'],
+      });
+
+      await assert.rejects(
+        provider.token({
+          grant_type: 'password',
+          client_id: 'code-only',
+          username: 'alice',
+          password: 'secret',
+        }),
+        (err: Error) => err instanceof OAuthError && err.code === 'unauthorized_client'
+      );
+
+      provider.registerClient({
+        clientId: 'pw-only',
+        name: 'Password Only',
+        redirectUris: ['http://localhost:3000/callback'],
+        allowedGrants: ['password'],
+      });
+
+      const pair = await provider.token({
+        grant_type: 'password',
+        client_id: 'pw-only',
+        username: 'alice',
+        password: 'secret',
+      });
+
+      await assert.rejects(
+        provider.token({
+          grant_type: 'refresh_token',
+          client_id: 'pw-only',
+          refresh_token: pair.refresh_token,
+        }),
+        (err: Error) => err instanceof OAuthError && err.code === 'unauthorized_client'
+      );
+      assert.strictEqual(provider.introspect(pair.refresh_token!).active, true);
+    });
+
+    it('rejects refresh token scope escalation without revoking token', async () => {
+      const first = await provider.token({
+        grant_type: 'password',
+        client_id: 'web',
+        client_secret: 'web-secret',
+        username: 'alice',
+        password: 'secret',
+        scope: 'read write',
+      });
+
+      await assert.rejects(
+        provider.token({
+          grant_type: 'refresh_token',
+          client_id: 'web',
+          client_secret: 'web-secret',
+          refresh_token: first.refresh_token,
+          scope: 'admin',
+        }),
+        (err: Error) => err instanceof OAuthError && err.code === 'invalid_scope'
+      );
+
+      const narrowed = await provider.token({
+        grant_type: 'refresh_token',
+        client_id: 'web',
+        client_secret: 'web-secret',
+        refresh_token: first.refresh_token,
+        scope: 'read',
+      });
+      assert.strictEqual(narrowed.scope, 'read');
     });
   });
 

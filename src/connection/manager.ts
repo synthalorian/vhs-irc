@@ -63,7 +63,11 @@ export class ConnectionManager {
     const data = JSON.stringify(msg);
     for (const client of this.clients.values()) {
       if (client.socket.readyState === WebSocket.OPEN) {
-        client.socket.send(data);
+        try {
+          client.socket.send(data);
+        } catch {
+          // Skip clients whose socket failed to send
+        }
       }
     }
   }
@@ -71,7 +75,11 @@ export class ConnectionManager {
   sendTo(clientId: string, msg: IrcMessage): void {
     const client = this.clients.get(clientId);
     if (client && client.socket.readyState === WebSocket.OPEN) {
-      client.socket.send(JSON.stringify(msg));
+      try {
+        client.socket.send(JSON.stringify(msg));
+      } catch {
+        // Ignore failed socket write
+      }
     }
   }
 

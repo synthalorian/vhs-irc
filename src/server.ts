@@ -1,8 +1,7 @@
 import express from 'express';
 import { createServer } from 'http';
-import multer from 'multer';
-import { mkdirSync } from 'fs';
-import { join, extname } from 'path';
+import { join } from 'path';
+import { createUploadMiddleware, createUploadHandler, handleUploadError } from './upload';
 import { IrcWebSocketServer } from './websocket/server';
 import { getDatabase, MessageRepository, UploadRepository, NetworkRepository, ChannelRepository, UserRepository } from './db';
 import { BouncerManager } from './bouncer';
@@ -12,20 +11,7 @@ const app = express();
 const httpServer = createServer(app);
 
 const UPLOAD_DIR = join(process.cwd(), 'data', 'uploads');
-mkdirSync(UPLOAD_DIR, { recursive: true });
-
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
-  filename: (_req, file, cb) => {
-    const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-    cb(null, `${uniqueSuffix}${extname(file.originalname)}`);
-  },
-});
-
-const upload = multer({
-  storage,
-  limits: { fileSize: 10 * 1024 * 1024 },
-});
+const upload = createUploadMiddleware(UPLOAD_DIR);
 
 app.use('/node_modules', express.static('node_modules'));
 app.use(express.static('public'));
@@ -149,53 +135,15 @@ async function main() {
     authProvider,
   });
 
-  app.post('/api/upload', upload.single('file'), async (req, res) => {
-    try {
-      if (!req.file) {
-        res.status(400).json({ error: 'No file provided' });
-        return;
-      }
-
-      const { originalname, mimetype, size, filename } = req.file;
-      const uploadedBy = req.body.nick || 'anonymous';
-      const channel = req.body.channel || null;
-
-      const uploadRecord = await uploadRepo.create({
-        filename,
-        originalName: originalname,
-        mimeType: mimetype,
-        size,
-        uploadedBy,
-        channel,
-      });
-
-      const fileUrl = `/uploads/${filename}`;
-
-      wsServer.broadcast({
-        command: 'FILE_SHARE',
-        params: [
-          uploadedBy,
-          channel || '',
-          originalname,
-          fileUrl,
-          mimetype,
-          String(size),
-        ],
-      });
-
-      res.json({
-        success: true,
-        id: uploadRecord.id,
-        filename: originalname,
-        url: fileUrl,
-        mimeType: mimetype,
-        size,
-      });
-    } catch (err) {
-      console.error('Upload error:', err);
-      res.status(500).json({ error: 'Upload failed' });
-    }
-  });
+  app.post(
+    '/api/upload',
+    upload.single('file'),
+    createUploadHandler({
+      uploadRepo,
+      broadcast: (msg) => wsServer.broadcast(msg),
+    }),
+    handleUploadError
+  );
 
   app.get('/api/uploads', async (_req, res) => {
     try {

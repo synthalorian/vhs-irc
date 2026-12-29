@@ -84,6 +84,15 @@ export class OAuth2Provider {
       throw new OAuthError('invalid_request', 'redirect_uri not registered for client');
     }
 
+    if (input.code_challenge !== undefined || input.code_challenge_method !== undefined) {
+      if (!input.code_challenge || input.code_challenge_method !== 'S256') {
+        throw new OAuthError('invalid_request', 'Only S256 code_challenge_method is supported');
+      }
+      if (!/^[A-Za-z0-9_-]{43,128}$/.test(input.code_challenge)) {
+        throw new OAuthError('invalid_request', 'Invalid code_challenge');
+      }
+    }
+
     const code = generateId(24);
     const authCode: AuthorizationCode = {
       code,
@@ -92,7 +101,7 @@ export class OAuth2Provider {
       userId,
       scope: input.scope || 'default',
       codeChallenge: input.code_challenge,
-      codeChallengeMethod: input.code_challenge_method === 'S256' ? 'S256' : undefined,
+      codeChallengeMethod: input.code_challenge ? 'S256' : undefined,
       expiresAt: Date.now() + this.codeTtl * 1000,
       used: false,
     };
@@ -186,9 +195,14 @@ export class OAuth2Provider {
       throw new OAuthError('invalid_grant', 'Authorization code mismatch');
     }
 
-    if (authCode.codeChallenge && authCode.codeChallengeMethod === 'S256') {
+    this.assertGrantAllowed(client, 'authorization_code');
+
+    if (authCode.codeChallenge) {
       if (!input.code_verifier) {
         throw new OAuthError('invalid_request', 'code_verifier is required');
+      }
+      if (!/^[A-Za-z0-9._~-]{43,128}$/.test(input.code_verifier)) {
+        throw new OAuthError('invalid_grant', 'Invalid code_verifier');
       }
       const challenge = generateCodeChallenge(input.code_verifier);
       if (challenge !== authCode.codeChallenge) {
@@ -197,6 +211,12 @@ export class OAuth2Provider {
     }
 
     return this.issueTokenPair(client.clientId, authCode.userId, authCode.scope);
+  }
+
+  private assertGrantAllowed(client: OAuthClient, grantType: GrantType): void {
+    if (!Array.isArray(client.allowedGrants) || !client.allowedGrants.includes(grantType)) {
+      throw new OAuthError('unauthorized_client', `Client is not authorized to use grant_type ${grantType}`);
+    }
   }
 
   private exchangeRefreshToken(client: OAuthClient, input: TokenRequest): TokenResponse {
@@ -209,13 +229,28 @@ export class OAuth2Provider {
       throw new OAuthError('invalid_grant', 'Invalid refresh token');
     }
 
+    this.assertGrantAllowed(client, 'refresh_token');
+
     const record = this.tokens.findRefresh(input.refresh_token);
     if (!record) {
       throw new OAuthError('invalid_grant', 'Refresh token revoked or expired');
     }
 
+    let nextScope = record.scope;
+    if (input.scope !== undefined) {
+      if (typeof input.scope !== 'string') {
+        throw new OAuthError('invalid_scope', 'scope must be a string');
+      }
+      const granted = new Set(record.scope.split(/\s+/).filter(Boolean));
+      const requested = input.scope.split(/\s+/).filter(Boolean);
+      if (!requested.every((s) => granted.has(s))) {
+        throw new OAuthError('invalid_scope', 'Requested scope exceeds granted scope');
+      }
+      nextScope = requested.join(' ');
+    }
+
     this.tokens.revokeRefresh(input.refresh_token);
-    return this.issueTokenPair(client.clientId, record.userId, input.scope || record.scope);
+    return this.issueTokenPair(client.clientId, record.userId, nextScope);
   }
 
   private async exchangePassword(client: OAuthClient, input: TokenRequest): Promise<TokenResponse> {
@@ -226,6 +261,8 @@ export class OAuth2Provider {
     if (!this.verifier) {
       throw new OAuthError('unsupported_grant_type', 'Password grant is not configured');
     }
+
+    this.assertGrantAllowed(client, 'password');
 
     const user = await this.verifier.verify(input.username, input.password);
     if (!user) {

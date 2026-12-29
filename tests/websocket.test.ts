@@ -126,6 +126,32 @@ describe('ConnectionManager', () => {
     assert.strictEqual(receivedMsg!.command, 'PRIVMSG');
   });
 
+  it('continues broadcasting when one client socket throws on send', () => {
+    const received: string[] = [];
+    const badSocket = {
+      close() {},
+      on() {},
+      readyState: 1,
+      send() {
+        throw new Error('broken pipe');
+      },
+    } as unknown as WebSocket;
+    const goodSocket = {
+      close() {},
+      on() {},
+      readyState: 1,
+      send(data: string) {
+        received.push(data);
+      },
+    } as unknown as WebSocket;
+
+    manager.addClient(badSocket);
+    manager.addClient(goodSocket);
+
+    assert.doesNotThrow(() => manager.broadcast({ command: 'NOTICE', params: ['hi'] }));
+    assert.strictEqual(received.length, 1);
+  });
+
   it('ignores invalid message shapes and continues past throwing handlers', async () => {
     const received: IrcMessage[] = [];
     let messageHandler: ((data: Buffer) => void) | null = null;

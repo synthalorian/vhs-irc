@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { TokenPayload } from './types';
 
 export function getSigningSecret(): string {
@@ -59,5 +59,5 @@ export function verifyToken(token: string, secret = getSigningSecret()): TokenPa
 }
 
 export function generateCodeChallenge(verifier: string): string {
-  return createHmac('sha256', verifier).digest('base64url').replace(/=+$/, '');
+  return createHash('sha256').update(verifier, 'ascii').digest('base64url').replace(/=+$/, '');
 }
