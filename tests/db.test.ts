@@ -668,3 +668,110 @@ describe('Database concurrency and integrity regressions', () => {
     assert.deepStrictEqual(recent.map((m) => m.content), ['m3', 'm2', 'm1']);
   });
 });
+
+describe('ChannelRepository cross-network isolation', () => {
+  let db: DatabaseConnection;
+  let channels: ChannelRepository;
+  let messages: MessageRepository;
+  let networks: NetworkRepository;
+
+  beforeEach(async () => {
+    db = new DatabaseConnection(':memory:');
+    await db.init();
+    channels = new ChannelRepository(db);
+    messages = new MessageRepository(db);
+    networks = new NetworkRepository(db);
+  });
+
+  afterEach(async () => {
+    await db.close();
+  });
+
+  async function twoNetworksWithChannel(name: string) {
+    const netA = await networks.create({ name: 'net-a', host: '127.0.0.1', port: 6667, nick: 'botA' });
+    const netB = await networks.create({ name: 'net-b', host: '127.0.0.1', port: 6667, nick: 'botB' });
+    const chA = await channels.create({ networkId: netA.id, name, topic: 'topic on A' });
+    const chB = await channels.create({ networkId: netB.id, name, topic: 'topic on B' });
+    await messages.create({ networkId: netA.id, channel: name, nick: 'alice', content: 'msg A1' });
+    await messages.create({ networkId: netA.id, channel: name, nick: 'alice', content: 'msg A2' });
+    await messages.create({ networkId: netB.id, channel: name, nick: 'bob', content: 'msg B1' });
+    await messages.create({ networkId: netB.id, channel: name, nick: 'bob', content: 'msg B2' });
+    return { netA, netB, chA, chB };
+  }
+
+  it('scopes findByName to networkId when provided', async () => {
+    const { netB, chB } = await twoNetworksWithChannel('#shared');
+
+    const foundB = await channels.findByName('#shared', netB.id);
+    assert.ok(foundB);
+    assert.strictEqual(foundB!.id, chB.id);
+    assert.strictEqual(foundB!.network_id, netB.id);
+    assert.strictEqual(foundB!.topic, 'topic on B');
+  });
+
+  it('deletes by name only on the specified network and cleans up its messages', async () => {
+    const { netA, netB } = await twoNetworksWithChannel('#shared');
+
+    await channels.deleteByName('#shared', netB.id);
+
+    assert.strictEqual(await channels.findByNetworkAndName(netB.id, '#shared'), undefined);
+    assert.ok(await channels.findByNetworkAndName(netA.id, '#shared'));
+
+    const messagesA = await messages.findByNetwork(netA.id, 100);
+    assert.strictEqual(messagesA.length, 2);
+    const messagesB = await messages.findByNetwork(netB.id, 100);
+    assert.strictEqual(messagesB.length, 0);
+  });
+
+  it('does not delete same-named channels across all networks on unscoped deleteByName', async () => {
+    await twoNetworksWithChannel('#general');
+    assert.strictEqual(await channels.count(), 2);
+
+    await channels.deleteByName('#general');
+
+    assert.strictEqual(await channels.count(), 1);
+    assert.strictEqual((await channels.findAll()).length, 1);
+  });
+
+  it('deletes only the target channel messages on deleteById without touching other networks', async () => {
+    const { netA, netB, chA, chB } = await twoNetworksWithChannel('#general');
+    await messages.create({ channel: '#general', nick: 'global', content: 'unscoped message' });
+
+    await channels.deleteById(chA.id);
+
+    assert.strictEqual(await channels.findById(chA.id), undefined);
+    assert.ok(await channels.findById(chB.id));
+
+    assert.strictEqual((await messages.findByNetwork(netA.id, 100)).length, 0);
+    assert.strictEqual((await messages.findByNetwork(netB.id, 100)).length, 2);
+    assert.strictEqual(await messages.count(), 3);
+
+    await channels.deleteById(chA.id);
+    assert.strictEqual(await channels.count(), 1);
+  });
+
+  it('rolls back message deletions if channel deletion fails and leaves the connection usable', async () => {
+    const { netA, chA } = await twoNetworksWithChannel('#general');
+
+    const originalRun = db.run.bind(db);
+    db.run = (sql: string, params: unknown[] = []) => {
+      if (sql.includes('DELETE FROM channels')) {
+        return Promise.reject(new Error('forced channel delete failure'));
+      }
+      return originalRun(sql, params);
+    };
+
+    try {
+      await assert.rejects(channels.deleteById(chA.id), /forced channel delete failure/);
+    } finally {
+      db.run = originalRun;
+    }
+
+    assert.ok(await channels.findById(chA.id));
+    assert.strictEqual((await messages.findByNetwork(netA.id, 100)).length, 2);
+
+    await channels.deleteById(chA.id);
+    assert.strictEqual(await channels.findById(chA.id), undefined);
+    assert.strictEqual((await messages.findByNetwork(netA.id, 100)).length, 0);
+  });
+});

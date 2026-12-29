@@ -51,9 +51,12 @@ export class ChannelRepository {
     );
   }
 
-  async findByName(name: string): Promise<ChannelRecord | undefined> {
+  async findByName(name: string, networkId?: number): Promise<ChannelRecord | undefined> {
+    if (networkId !== undefined) {
+      return this.findByNetworkAndName(networkId, name);
+    }
     return this.db.get<ChannelRecord>(
-      `SELECT * FROM channels WHERE name = ?`,
+      `SELECT * FROM channels WHERE name = ? ORDER BY id ASC`,
       [name]
     );
   }
@@ -111,11 +114,31 @@ export class ChannelRepository {
   }
 
   async deleteById(id: number): Promise<void> {
-    await this.db.run(`DELETE FROM channels WHERE id = ?`, [id]);
+    const record = await this.findById(id);
+    if (!record) return;
+
+    await this.db.run('BEGIN');
+    try {
+      await this.db.run(`DELETE FROM messages WHERE network_id = ? AND channel = ?`, [
+        record.network_id,
+        record.name,
+      ]);
+      await this.db.run(`DELETE FROM channels WHERE id = ?`, [record.id]);
+      await this.db.run('COMMIT');
+    } catch (err) {
+      await this.db.run('ROLLBACK').catch(() => {});
+      throw err;
+    }
   }
 
-  async deleteByName(name: string): Promise<void> {
-    await this.db.run(`DELETE FROM channels WHERE name = ?`, [name]);
+  async deleteByName(name: string, networkId?: number): Promise<void> {
+    const record =
+      networkId !== undefined
+        ? await this.findByNetworkAndName(networkId, name)
+        : await this.findByName(name);
+    if (record) {
+      await this.deleteById(record.id);
+    }
   }
 
   async deleteByNetwork(networkId: number): Promise<void> {
