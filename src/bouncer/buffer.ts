@@ -14,7 +14,7 @@ export class MessageBuffer {
   private maxSize: number;
 
   constructor(maxSize = 10000) {
-    this.maxSize = maxSize;
+    this.maxSize = Number.isNaN(maxSize) || maxSize < 0 ? 10000 : maxSize;
   }
 
   /**
@@ -45,7 +45,27 @@ export class MessageBuffer {
 
     // Trim if exceeding max size
     if (clientBuffer.length > this.maxSize) {
-      clientBuffer.splice(0, clientBuffer.length - this.maxSize);
+      this.trimToCapacity(clientId, clientBuffer);
+    }
+  }
+
+  private trimToCapacity(clientId: string, clientBuffer: BufferedMessage[]): void {
+    let overflow = clientBuffer.length - this.maxSize;
+    const kept: BufferedMessage[] = [];
+
+    for (const item of clientBuffer) {
+      if (overflow > 0 && item.delivered) {
+        overflow--;
+      } else {
+        kept.push(item);
+      }
+    }
+
+    const trimmed = overflow > 0 ? kept.slice(overflow) : kept;
+    if (trimmed.length === 0) {
+      this.buffers.delete(clientId);
+    } else {
+      this.buffers.set(clientId, trimmed);
     }
   }
 

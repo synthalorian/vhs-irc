@@ -88,6 +88,68 @@ describe('MessageBuffer', () => {
     buffer.pruneDelivered(0); // Immediate prune
     assert.strictEqual(buffer.getBufferSize('client1'), 0);
   });
+
+  it('evicts delivered messages before dropping undelivered ones on overflow', () => {
+    const b = new MessageBuffer(3);
+    b.bufferForClient('client1', 1, 'libera', { command: 'PRIVMSG', params: ['#a', 'one'] });
+    b.bufferForClient('client1', 1, 'libera', { command: 'PRIVMSG', params: ['#a', 'two'] });
+    b.bufferForClient('client1', 1, 'libera', { command: 'PRIVMSG', params: ['#a', 'three'] });
+
+    const initialIds = b.getUndelivered('client1').map((m) => m.id);
+    b.markDelivered('client1', [initialIds[2]]);
+
+    b.bufferForClient('client1', 1, 'libera', { command: 'PRIVMSG', params: ['#a', 'four'] });
+
+    assert.deepStrictEqual(
+      b.getUndelivered('client1').map((m) => m.message.params[1]),
+      ['one', 'two', 'four']
+    );
+    assert.strictEqual(b.getBufferSize('client1'), 3);
+
+    b.bufferForClient('client1', 1, 'libera', { command: 'PRIVMSG', params: ['#a', 'five'] });
+    assert.deepStrictEqual(
+      b.getUndelivered('client1').map((m) => m.message.params[1]),
+      ['two', 'four', 'five']
+    );
+    assert.strictEqual(b.getBufferSize('client1'), 3);
+  });
+
+  it('evicts interleaved delivered entries before undelivered entries', () => {
+    const b = new MessageBuffer(4);
+    for (const text of ['m1', 'm2', 'm3', 'm4']) {
+      b.bufferForClient('client1', 1, 'libera', { command: 'PRIVMSG', params: ['#a', text] });
+    }
+
+    const ids = b.getUndelivered('client1').map((m) => m.id);
+    b.markDelivered('client1', [ids[1], ids[2]]);
+
+    b.bufferForClient('client1', 1, 'libera', { command: 'PRIVMSG', params: ['#a', 'm5'] });
+    b.bufferForClient('client1', 1, 'libera', { command: 'PRIVMSG', params: ['#a', 'm6'] });
+
+    assert.deepStrictEqual(
+      b.getUndelivered('client1').map((m) => m.message.params[1]),
+      ['m1', 'm4', 'm5', 'm6']
+    );
+    assert.strictEqual(b.getBufferSize('client1'), 4);
+  });
+
+  it('handles zero, negative, and NaN maxSize without losing all messages or disabling bounds', () => {
+    const zero = new MessageBuffer(0);
+    zero.bufferForClient('client1', 1, 'libera', { command: 'PRIVMSG', params: ['#a', 'hi'] });
+    assert.strictEqual(zero.getBufferSize('client1'), 0);
+    assert.strictEqual(zero.getTotalSize(), 0);
+
+    const negative = new MessageBuffer(-5);
+    negative.bufferForClient('client1', 1, 'libera', { command: 'PRIVMSG', params: ['#a', 'kept'] });
+    assert.strictEqual(negative.getUndelivered('client1').length, 1);
+
+    const nan = new MessageBuffer(NaN);
+    for (let i = 0; i < 20; i++) {
+      nan.bufferForClient('client1', 1, 'libera', { command: 'PRIVMSG', params: ['#a', String(i)] });
+    }
+    assert.strictEqual(nan.getBufferSize('client1'), 20);
+    assert.strictEqual(nan.getUndelivered('client1').length, 20);
+  });
 });
 
 describe('BouncerManager', () => {
